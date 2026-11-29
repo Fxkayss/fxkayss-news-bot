@@ -1,16 +1,20 @@
 name: FX Kayss News Bot
 
+# GitHub's own schedule is too irregular for this bot, so each run keeps the bot
+# going itself: it checks every 5 minutes for ~5h40m, then starts the next run.
+# The schedule below only restarts the chain if it ever stops.
 on:
   schedule:
-    - cron: "2-59/5 * * * *"    # every 5 minutes (off the top of the hour)
-  workflow_dispatch:           # "Run workflow" button for manual runs
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
     inputs:
       command:
-        description: "tick / ids / morning / evening / test"
-        default: "tick"
+        description: "loop / tick / ids / morning / evening / test"
+        default: "loop"
 
 permissions:
-  contents: write              # lets the bot save which messages it already sent
+  contents: write              # save which messages were already sent
+  actions: write               # start the next run
 
 concurrency:
   group: news-bot
@@ -19,7 +23,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -31,15 +35,30 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNELS: ${{ secrets.CHANNELS }}
           ALERT_MINUTES: "45"
-          CMD: ${{ github.event.inputs.command || 'tick' }}
-        run: |
-          base64 -d bot.b64 | gunzip > bot.sh   # bot.b64 = compressed bot.sh
-          zsh bot.sh "$CMD"
-
-      - name: Save state
+          CMD: ${{ github.event.inputs.command || 'loop' }}
         run: |
           git config user.name "fxkayss-bot"
           git config user.email "fxkayss-bot@users.noreply.github.com"
-          shopt -s nullglob; f=(state/morning-* state/evening-* state/alert-*)
-          [ ${#f[@]} -gt 0 ] && git add -f "${f[@]}"
-          git diff --cached --quiet || (git commit -q -m "bot state" && git push -q)
+          save() {
+            shopt -s nullglob; f=(state/morning-* state/evening-* state/alert-*)
+            [ ${#f[@]} -gt 0 ] && git add -f "${f[@]}"
+            git diff --cached --quiet || { git commit -q -m "bot state" && { git push -q || { git pull -q --rebase && git push -q; }; }; }
+          }
+          if [ "$CMD" != "loop" ]; then
+            base64 -d bot.b64 | gunzip > bot.sh
+            zsh bot.sh "$CMD"; save; exit 0
+          fi
+          end=$(( $(date +%s) + 340 * 60 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            git pull -q --rebase || true
+            base64 -d bot.b64 | gunzip > bot.sh   # bot.b64 = compressed bot.sh
+            zsh bot.sh tick || true
+            save || true
+            sleep 300
+          done
+
+      - name: Start next run
+        if: ${{ always() && (github.event.inputs.command || 'loop') == 'loop' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run news-bot.yml --ref main -f command=loop
